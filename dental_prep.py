@@ -27,7 +27,7 @@ Programmatic:
   result = process_scan("scan.stl", log=print)
 
 Dependencies:
-  pip install trimesh pymeshfix numpy shapely rtree mapbox_earcut
+  pip install trimesh pymeshfix numpy scipy networkx shapely rtree mapbox_earcut
   (optional, for --preview: matplotlib; for faster preview: fast_simplification)
 """
 

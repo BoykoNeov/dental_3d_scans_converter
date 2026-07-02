@@ -34,6 +34,66 @@ except Exception:
 SCAN_EXTS = (".stl", ".ply", ".obj")
 
 
+class Tooltip:
+    """Show a small popup with help text while the pointer hovers a widget.
+
+    Pure UI-thread event handling (<Enter>/<Leave>/<Motion>) — no worker
+    thread ever touches this, so no thread-safety concerns. The popup is a
+    borderless Toplevel created on enter and destroyed on leave, so no
+    orphan windows linger.
+    """
+
+    def __init__(self, widget, text, delay=400, wraplength=320):
+        self.widget = widget
+        self.text = text
+        self.delay = delay          # ms to hover before the tip appears
+        self.wraplength = wraplength
+        self._after_id = None
+        self._tip = None
+        widget.bind("<Enter>", self._schedule, add="+")
+        widget.bind("<Leave>", self._hide, add="+")
+        widget.bind("<ButtonPress>", self._hide, add="+")
+
+    def _schedule(self, _event=None):
+        self._cancel()
+        self._after_id = self.widget.after(self.delay, self._show)
+
+    def _cancel(self):
+        if self._after_id is not None:
+            self.widget.after_cancel(self._after_id)
+            self._after_id = None
+
+    def _show(self):
+        if self._tip is not None:
+            return
+        x = self.widget.winfo_rootx() + 16
+        y = self.widget.winfo_rooty() + self.widget.winfo_height() + 6
+        self._tip = tk.Toplevel(self.widget)
+        self._tip.wm_overrideredirect(True)
+        self._tip.wm_geometry(f"+{x}+{y}")
+        tk.Label(
+            self._tip, text=self.text, justify="left",
+            bg="#ffffe0", fg="#1a1a1a", relief="solid", bd=1,
+            font=("Segoe UI", 9), wraplength=self.wraplength,
+            padx=8, pady=5,
+        ).pack()
+
+    def _hide(self, _event=None):
+        self._cancel()
+        if self._tip is not None:
+            self._tip.destroy()
+            self._tip = None
+
+
+def _add_help(parent, text):
+    """Pack a small 'ⓘ' glyph into `parent` that shows `text` on hover."""
+    glyph = tk.Label(parent, text="ⓘ", fg="#2a6bb0", cursor="question_arrow",
+                     font=("Segoe UI", 10, "bold"))
+    glyph.pack(side="left", padx=(4, 0))
+    Tooltip(glyph, text)
+    return glyph
+
+
 class DentalPrepGUI:
     def __init__(self, root):
         self.root = root
@@ -100,6 +160,13 @@ class DentalPrepGUI:
                   command=lambda v: self.cut_lbl.config(text=f"{float(v):.0f}")).pack(side="left", padx=8)
         self.cut_lbl = ttk.Label(row, text="75", width=3)
         self.cut_lbl.pack(side="left")
+        _add_help(row,
+                  "How much of the ragged rim to slice off before capping a "
+                  "flat base.\n\nThis is a percentile of the scan's open-edge "
+                  "heights: a HIGHER value cuts lower and keeps MORE of the "
+                  "model (taller print); a LOWER value cuts higher and removes "
+                  "more of the uneven rim (shorter, cleaner base). Ignored when "
+                  "“Keep exact height” is on.")
 
         # keep-mm override
         row2 = ttk.Frame(frame)
@@ -111,6 +178,12 @@ class DentalPrepGUI:
         ttk.Spinbox(row2, from_=1, to=60, increment=0.5, width=6,
                     textvariable=self.keep_mm).pack(side="left", padx=8)
         ttk.Label(row2, text="(overrides cut percentile)").pack(side="left")
+        _add_help(row2,
+                  "Force the finished model to be exactly this tall (in mm), "
+                  "measured down from the highest tooth.\n\nWhen enabled, the "
+                  "base is cut at a fixed height instead of by the cut "
+                  "percentile — useful when you want every print the same "
+                  "thickness. Leave off to let the percentile decide.")
 
         # checkboxes
         row3 = ttk.Frame(frame)
@@ -119,10 +192,30 @@ class DentalPrepGUI:
         self.no_orient = tk.BooleanVar(value=False)
         self.no_cut = tk.BooleanVar(value=False)
         self.preview = tk.BooleanVar(value=False)
-        ttk.Checkbutton(row3, text="Flip orientation", variable=self.flip).pack(side="left", padx=(0, 12))
-        ttk.Checkbutton(row3, text="No auto-orient", variable=self.no_orient).pack(side="left", padx=(0, 12))
-        ttk.Checkbutton(row3, text="No base cut", variable=self.no_cut).pack(side="left", padx=(0, 12))
-        ttk.Checkbutton(row3, text="Save preview PNG", variable=self.preview).pack(side="left")
+        ttk.Checkbutton(row3, text="Flip orientation", variable=self.flip).pack(side="left")
+        _add_help(row3,
+                  "Turn the model upside down relative to auto-orientation.\n\n"
+                  "The tool tries to point the teeth up (+Z) on its own. If it "
+                  "guesses wrong and the teeth end up facing the build plate, "
+                  "tick this to invert the result.")
+        ttk.Checkbutton(row3, text="No auto-orient", variable=self.no_orient).pack(side="left", padx=(12, 0))
+        _add_help(row3,
+                  "Skip automatic teeth-up orientation entirely and keep the "
+                  "scan’s original rotation.\n\nUse this if the scan is already "
+                  "oriented the way you want, or if auto-orient is misbehaving "
+                  "on an unusual mesh.")
+        ttk.Checkbutton(row3, text="No base cut", variable=self.no_cut).pack(side="left", padx=(12, 0))
+        _add_help(row3,
+                  "Repair the holes into a watertight solid but DON’T slice a "
+                  "flat base.\n\nYou get the full closed shell with no flat "
+                  "bottom — handy when you only need a sealed model, or want to "
+                  "cut the base yourself in a slicer. Disables the cut "
+                  "percentile / keep-height settings.")
+        ttk.Checkbutton(row3, text="Save preview PNG", variable=self.preview).pack(side="left", padx=(12, 0))
+        _add_help(row3,
+                  "Also write a PNG image next to the output STL showing top, "
+                  "bottom, and side views of the finished model.\n\nA quick way "
+                  "to eyeball the result without opening it in a slicer.")
 
     def _build_actions(self):
         frame = ttk.Frame(self.root)
