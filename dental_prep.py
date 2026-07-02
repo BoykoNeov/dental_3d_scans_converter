@@ -73,7 +73,7 @@ def repair(mesh, log=_default_log):
     return solid
 
 
-def _teeth_normal(rim_points, vertices, flip_override=False):
+def _teeth_normal(rim_points, vertices):
     """Least-squares plane normal of the rim, pointed toward the teeth side."""
     centroid = rim_points.mean(axis=0)
     # plane normal = smallest singular vector of centered rim points
@@ -82,8 +82,6 @@ def _teeth_normal(rim_points, vertices, flip_override=False):
     # point the normal toward the bulk of the mesh (the teeth side)
     side = np.sign((vertices - centroid) @ normal)
     if side.sum() < 0:
-        normal = -normal
-    if flip_override:
         normal = -normal
     return normal
 
@@ -100,9 +98,12 @@ def auto_orient(solid, rim_points, flip_override=False, log=_default_log):
         log("rim too small for auto-orientation; leaving as-is")
         normal = np.array([0.0, 0.0, 1.0])
     else:
-        normal = _teeth_normal(rim_points, solid.vertices, flip_override)
-        if flip_override:
-            log("orientation flipped by --flip")
+        normal = _teeth_normal(rim_points, solid.vertices)
+
+    # apply --flip at function scope so it overrides even the default normal
+    if flip_override:
+        normal = -normal
+        log("orientation flipped by --flip")
 
     # rotation taking `normal` to +Z
     rot = trimesh.geometry.align_vectors(normal, [0, 0, 1])
