@@ -1,0 +1,9 @@
+trimesh
+pymeshfix
+numpy
+shapely
+rtree
+mapbox_earcut
+matplotlib
+fast_simplification
+tkinterdnd2

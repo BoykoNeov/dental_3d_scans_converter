@@ -1,0 +1,262 @@
+#!/usr/bin/env python3
+"""
+dental_prep_gui.py — drag-and-drop / browse front-end for dental_prep.
+
+Drop one or more raw dental scans (STL/PLY/OBJ) onto the window, or click
+Browse to pick them. Set the options, hit Convert, and each scan is turned
+into a print-ready `<name>_print_ready.stl` next to the original.
+
+Run:
+  python dental_prep_gui.py
+
+Dependencies: everything in requirements.txt. Drag-and-drop needs
+`tkinterdnd2`; if it is missing, the window still works with the Browse
+button (drag-and-drop is simply disabled).
+"""
+
+import os
+import queue
+import threading
+import tkinter as tk
+from tkinter import filedialog, ttk
+
+from dental_prep import process_scan
+
+# tkinterdnd2 is optional: with it we get native file drag-and-drop; without
+# it the Browse button still provides file selection.
+try:
+    from tkinterdnd2 import DND_FILES, TkinterDnD
+    _HAS_DND = True
+except Exception:
+    _HAS_DND = False
+
+
+SCAN_EXTS = (".stl", ".ply", ".obj")
+
+
+class DentalPrepGUI:
+    def __init__(self, root):
+        self.root = root
+        self.files = []               # queued input paths
+        self.log_queue = queue.Queue()  # worker thread -> UI thread
+        self.busy = False
+
+        root.title("Dental Scan → Print-Ready Converter")
+        root.geometry("760x640")
+        root.minsize(620, 520)
+
+        self._build_dropzone()
+        self._build_filelist()
+        self._build_options()
+        self._build_actions()
+        self._build_log()
+
+        # drain the worker log queue on the UI thread ~20x/sec
+        self.root.after(50, self._drain_log)
+
+    # ---------- UI construction ----------
+
+    def _build_dropzone(self):
+        self.drop = tk.Label(
+            self.root,
+            text=("⤓  Drag scan files here  (STL / PLY / OBJ)"
+                  if _HAS_DND else
+                  "Drag-and-drop unavailable — use Browse below"),
+            relief="ridge", bd=2, height=4,
+            bg="#eef3f8", fg="#2a4a6b", font=("Segoe UI", 11),
+        )
+        self.drop.pack(fill="x", padx=12, pady=(12, 6))
+        if _HAS_DND:
+            self.drop.drop_target_register(DND_FILES)
+            self.drop.dnd_bind("<<Drop>>", self._on_drop)
+
+    def _build_filelist(self):
+        frame = ttk.LabelFrame(self.root, text="Queued scans")
+        frame.pack(fill="both", expand=False, padx=12, pady=6)
+
+        self.listbox = tk.Listbox(frame, height=5, activestyle="none")
+        self.listbox.pack(side="left", fill="both", expand=True, padx=(6, 0), pady=6)
+        sb = ttk.Scrollbar(frame, orient="vertical", command=self.listbox.yview)
+        sb.pack(side="left", fill="y", pady=6)
+        self.listbox.config(yscrollcommand=sb.set)
+
+        btns = ttk.Frame(frame)
+        btns.pack(side="left", fill="y", padx=6, pady=6)
+        ttk.Button(btns, text="Browse…", command=self._browse).pack(fill="x", pady=2)
+        ttk.Button(btns, text="Remove", command=self._remove_selected).pack(fill="x", pady=2)
+        ttk.Button(btns, text="Clear", command=self._clear).pack(fill="x", pady=2)
+
+    def _build_options(self):
+        frame = ttk.LabelFrame(self.root, text="Options")
+        frame.pack(fill="x", padx=12, pady=6)
+
+        # cut percentile
+        row = ttk.Frame(frame)
+        row.pack(fill="x", padx=8, pady=4)
+        ttk.Label(row, text="Cut percentile (higher keeps more model):").pack(side="left")
+        self.cut_percentile = tk.DoubleVar(value=75)
+        ttk.Scale(row, from_=10, to=95, variable=self.cut_percentile,
+                  orient="horizontal", length=180,
+                  command=lambda v: self.cut_lbl.config(text=f"{float(v):.0f}")).pack(side="left", padx=8)
+        self.cut_lbl = ttk.Label(row, text="75", width=3)
+        self.cut_lbl.pack(side="left")
+
+        # keep-mm override
+        row2 = ttk.Frame(frame)
+        row2.pack(fill="x", padx=8, pady=4)
+        self.keep_enabled = tk.BooleanVar(value=False)
+        ttk.Checkbutton(row2, text="Keep exact height (mm):",
+                        variable=self.keep_enabled).pack(side="left")
+        self.keep_mm = tk.DoubleVar(value=8.0)
+        ttk.Spinbox(row2, from_=1, to=60, increment=0.5, width=6,
+                    textvariable=self.keep_mm).pack(side="left", padx=8)
+        ttk.Label(row2, text="(overrides cut percentile)").pack(side="left")
+
+        # checkboxes
+        row3 = ttk.Frame(frame)
+        row3.pack(fill="x", padx=8, pady=4)
+        self.flip = tk.BooleanVar(value=False)
+        self.no_orient = tk.BooleanVar(value=False)
+        self.no_cut = tk.BooleanVar(value=False)
+        self.preview = tk.BooleanVar(value=False)
+        ttk.Checkbutton(row3, text="Flip orientation", variable=self.flip).pack(side="left", padx=(0, 12))
+        ttk.Checkbutton(row3, text="No auto-orient", variable=self.no_orient).pack(side="left", padx=(0, 12))
+        ttk.Checkbutton(row3, text="No base cut", variable=self.no_cut).pack(side="left", padx=(0, 12))
+        ttk.Checkbutton(row3, text="Save preview PNG", variable=self.preview).pack(side="left")
+
+    def _build_actions(self):
+        frame = ttk.Frame(self.root)
+        frame.pack(fill="x", padx=12, pady=6)
+        self.convert_btn = ttk.Button(frame, text="Convert", command=self._start_convert)
+        self.convert_btn.pack(side="left")
+        self.progress = ttk.Progressbar(frame, mode="indeterminate", length=200)
+        self.progress.pack(side="left", padx=12)
+        self.status = ttk.Label(frame, text="Ready")
+        self.status.pack(side="left")
+
+    def _build_log(self):
+        frame = ttk.LabelFrame(self.root, text="Log")
+        frame.pack(fill="both", expand=True, padx=12, pady=(6, 12))
+        self.logbox = tk.Text(frame, height=10, wrap="word", state="disabled",
+                              bg="#1e1e1e", fg="#d4d4d4", font=("Consolas", 9))
+        self.logbox.pack(side="left", fill="both", expand=True, padx=(6, 0), pady=6)
+        sb = ttk.Scrollbar(frame, orient="vertical", command=self.logbox.yview)
+        sb.pack(side="left", fill="y", pady=6)
+        self.logbox.config(yscrollcommand=sb.set)
+
+    # ---------- file management ----------
+
+    def _add_files(self, paths):
+        added = 0
+        for p in paths:
+            p = os.path.normpath(p.strip())
+            if not p:
+                continue
+            if not p.lower().endswith(SCAN_EXTS):
+                self._log(f"skipped (not a scan file): {p}")
+                continue
+            if p in self.files:
+                continue
+            self.files.append(p)
+            self.listbox.insert("end", p)
+            added += 1
+        if added:
+            self.status.config(text=f"{len(self.files)} file(s) queued")
+
+    def _on_drop(self, event):
+        # tk returns a brace-wrapped, space-joined list; splitlist handles it
+        for p in self.root.tk.splitlist(event.data):
+            self._add_files([p])
+
+    def _browse(self):
+        paths = filedialog.askopenfilenames(
+            title="Select dental scans",
+            filetypes=[("3D scans", "*.stl *.ply *.obj"), ("All files", "*.*")],
+        )
+        if paths:
+            self._add_files(paths)
+
+    def _remove_selected(self):
+        for i in reversed(self.listbox.curselection()):
+            del self.files[i]
+            self.listbox.delete(i)
+
+    def _clear(self):
+        self.files.clear()
+        self.listbox.delete(0, "end")
+        self.status.config(text="Ready")
+
+    # ---------- logging (thread-safe) ----------
+
+    def _log(self, msg):
+        """Called from any thread — just enqueues; the UI thread renders it."""
+        self.log_queue.put(str(msg))
+
+    def _drain_log(self):
+        try:
+            while True:
+                msg = self.log_queue.get_nowait()
+                self.logbox.config(state="normal")
+                self.logbox.insert("end", msg + "\n")
+                self.logbox.see("end")
+                self.logbox.config(state="disabled")
+        except queue.Empty:
+            pass
+        self.root.after(50, self._drain_log)
+
+    # ---------- conversion ----------
+
+    def _start_convert(self):
+        if self.busy:
+            return
+        if not self.files:
+            self._log("No files queued. Drag scans in or click Browse.")
+            return
+
+        self.busy = True
+        self.convert_btn.config(state="disabled")
+        self.progress.start(12)
+        self.status.config(text="Converting…")
+
+        opts = dict(
+            keep=(self.keep_mm.get() if self.keep_enabled.get() else None),
+            cut_percentile=self.cut_percentile.get(),
+            flip=self.flip.get(),
+            no_orient=self.no_orient.get(),
+            no_cut=self.no_cut.get(),
+            preview_png=self.preview.get(),
+        )
+        files = list(self.files)
+        threading.Thread(target=self._worker, args=(files, opts), daemon=True).start()
+
+    def _worker(self, files, opts):
+        ok = 0
+        for path in files:
+            name = os.path.basename(path)
+            self._log(f"\n=== {name} ===")
+            try:
+                result = process_scan(path, log=self._log, **opts)
+                tag = "OK" if result["watertight"] else "OK (not fully watertight)"
+                self._log(f"[{tag}] -> {result['output']}")
+                ok += 1
+            except Exception as e:
+                self._log(f"[FAILED] {name}: {e}")
+        # hand the finish back to the UI thread
+        self.root.after(0, lambda: self._finish(ok, len(files)))
+
+    def _finish(self, ok, total):
+        self.progress.stop()
+        self.convert_btn.config(state="normal")
+        self.busy = False
+        self.status.config(text=f"Done: {ok}/{total} converted")
+        self._log(f"\nFinished: {ok}/{total} succeeded.")
+
+
+def main():
+    root = TkinterDnD.Tk() if _HAS_DND else tk.Tk()
+    DentalPrepGUI(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()

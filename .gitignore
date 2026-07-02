@@ -1,0 +1,25 @@
+# --- Patient data / scans: NEVER commit (this is a PUBLIC repo, scans are PHI) ---
+*.stl
+*.ply
+*.obj
+*_preview.png
+*_print_ready.*
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+
+# Virtual envs
+.venv/
+venv/
+env/
+
+# OS / editor cruft
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
